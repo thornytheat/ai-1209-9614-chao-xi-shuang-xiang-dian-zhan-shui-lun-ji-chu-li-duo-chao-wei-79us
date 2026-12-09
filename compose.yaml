@@ -1,0 +1,18 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18373:8000"
+    environment:
+      PYTHONPATH: /app/src
+      TIDAL_DB_PATH: /data/tidal_ledger.sqlite3
+    volumes:
+      - tidal_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  tidal_data:

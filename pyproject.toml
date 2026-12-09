@@ -1,0 +1,15 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tidal-turbine-revert"
+version = "0.1.0"
+description = "Bidirectional tidal power station turbine output multi-tide-level reduction and rule-version rollback engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.unittest]
+start-dir = "tests"
+pattern = "test_*.py"

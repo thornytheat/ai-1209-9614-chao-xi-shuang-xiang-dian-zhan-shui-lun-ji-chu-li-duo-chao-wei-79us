@@ -4,9 +4,10 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from tidal_turbine_revert.coordinator import TidalStationCoordinator
+from tidal_turbine_revert.reconciliation.contracts import RepairLimitExceeded
 from tidal_turbine_revert.sluice_head_feed.contracts import FeedValidationError
 from tidal_turbine_revert.tidal_wal_ledger.contracts import (
     IdempotencyMismatchError,
@@ -18,11 +19,17 @@ from tidal_turbine_revert.tidal_wal_ledger.contracts import (
 ROUTE_TABLE: tuple[tuple[str, str, str], ...] = (
     ("GET", "/healthz", "Service liveness and active tide-table version"),
     ("GET", "/routes", "Registered HTTP endpoint directory"),
-    ("GET", "/api/v1/tidal/state", "Active calibration snapshot, fence, and recent audit trail"),
+    ("GET", "/api/v1/tidal/state", "Active calibration snapshot, fence, generation snapshot, alerts and audit trail"),
     ("POST", "/api/v1/tidal/rules", "Publish a new tide-table rule calibration version"),
     ("POST", "/api/v1/tidal/ingest", "Ingest telemetry shard, reduce power features, and step model"),
-    ("POST", "/api/v1/tidal/retract", "Retract a committed shard and recompute active summary"),
+    ("POST", "/api/v1/tidal/retract", "Retract a committed shard and synchronously rebuild weights, snapshot and alerts"),
     ("POST", "/api/v1/tidal/rollback", "Roll back tide-table rule version and isolate stale state"),
+    ("POST", "/api/v1/tidal/reconcile", "Re-verify valid records, judge affected scope/granularity and repair all results"),
+    ("POST", "/api/v1/tidal/repair", "Alias of /api/v1/tidal/reconcile"),
+    ("POST", "/api/v1/tidal/repair-replay", "Alias of /api/v1/tidal/reconcile"),
+    ("POST", "/api/v1/tidal/backfill", "Backfill old data with cross-version routing and idempotent commit"),
+    ("GET", "/api/v1/tidal/alerts", "Query the corrected alert ledger (status/rule_version/limit)"),
+    ("GET", "/api/v1/tidal/reconciliations", "List repair runs with scope, granularity and evidence summaries"),
 )
 
 
@@ -38,7 +45,9 @@ class TidalRouter:
         raw_path: str,
         body: bytes = b"",
     ) -> tuple[int, dict[str, Any]]:
-        path = urlparse(raw_path).path
+        parsed_url = urlparse(raw_path)
+        path = parsed_url.path
+        query = parse_qs(parsed_url.query)
         verb = method.upper()
 
         if verb == "GET" and path == "/healthz":
@@ -62,11 +71,34 @@ class TidalRouter:
         if verb == "GET" and path == "/api/v1/tidal/state":
             return HTTPStatus.OK, self._coordinator.get_state()
 
+        if verb == "GET" and path == "/api/v1/tidal/alerts":
+            status = (query.get("status", [None])[0] or None)
+            rule_version = query.get("rule_version", [None])[0] or None
+            try:
+                limit = int(query.get("limit", ["100"])[0])
+            except (TypeError, ValueError):
+                limit = 100
+            alerts = self._coordinator.list_alerts(status=status, rule_version=rule_version, limit=limit)
+            open_alerts = self._coordinator.list_alerts(status="OPEN", limit=1000)
+            return HTTPStatus.OK, {"alerts": alerts, "open_count": len(open_alerts)}
+
+        if verb == "GET" and path == "/api/v1/tidal/reconciliations":
+            try:
+                limit = int(query.get("limit", ["20"])[0])
+            except (TypeError, ValueError):
+                limit = 20
+            return HTTPStatus.OK, {"runs": self._coordinator.list_reconciliations(limit=limit)}
+
         if verb == "POST" and path in {
             "/api/v1/tidal/rules",
             "/api/v1/tidal/ingest",
             "/api/v1/tidal/retract",
             "/api/v1/tidal/rollback",
+            "/api/v1/tidal/reconcile",
+            "/api/v1/tidal/repair",
+            "/api/v1/tidal/repair-replay",
+            "/api/v1/tidal/reconcile-repair",
+            "/api/v1/tidal/backfill",
         }:
             try:
                 payload = json.loads(body.decode("utf-8") if body else "{}")
@@ -82,11 +114,18 @@ class TidalRouter:
                     return HTTPStatus.OK, self._handle_ingest(payload)
                 if path == "/api/v1/tidal/retract":
                     return HTTPStatus.OK, self._handle_retract(payload)
+                if path in {"/api/v1/tidal/reconcile", "/api/v1/tidal/repair",
+                            "/api/v1/tidal/repair-replay", "/api/v1/tidal/reconcile-repair"}:
+                    return HTTPStatus.OK, self._handle_reconcile(payload)
+                if path == "/api/v1/tidal/backfill":
+                    return HTTPStatus.OK, self._handle_backfill(payload)
                 return HTTPStatus.OK, self._handle_rollback(payload)
             except (OptimisticLockConflict, IdempotencyMismatchError) as exc:
                 return HTTPStatus.CONFLICT, {"error": "conflict", "detail": str(exc)}
             except StaleVersionRejectedError as exc:
                 return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "stale_version", "detail": str(exc)}
+            except RepairLimitExceeded as exc:
+                return HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "repair_limit_exceeded", "detail": str(exc)}
             except LedgerNotFoundError as exc:
                 return HTTPStatus.NOT_FOUND, {"error": "not_found", "detail": str(exc)}
             except (FeedValidationError, KeyError, TypeError, ValueError) as exc:
@@ -141,6 +180,48 @@ class TidalRouter:
             target_version,
             expected_lock_rev=payload.get("expected_lock_rev"),
             reason=str(payload.get("reason", "api_rollback")),
+        )
+
+    def _handle_reconcile(self, payload: dict[str, Any]) -> dict[str, Any]:
+        records = payload.get("records")
+        if records is not None and not isinstance(records, list):
+            raise ValueError("records must be a list when provided")
+        cutoff = payload.get("cutoff_ts_ms")
+        return self._coordinator.reconcile(
+            records,
+            trigger_type=str(payload.get("trigger_type", "manual_reconcile")),
+            trigger_shard_id=payload.get("trigger_shard_id"),
+            trigger_ref=payload.get("trigger_ref"),
+            scope=str(payload.get("scope", "auto")),
+            granularity=payload.get("granularity"),
+            deadline_ms=payload.get("deadline_ms"),
+            max_peak_kib=payload.get("max_peak_kib"),
+            segment_gap_ms=payload.get("segment_gap_ms"),
+            idempotency_key=payload.get("idempotency_key"),
+            expected_lock_rev=payload.get("expected_lock_rev"),
+            cutoff_ts_ms=int(cutoff) if cutoff is not None else None,
+            reason=str(payload.get("reason", "api_reconcile")),
+            enforce_limits=bool(payload.get("enforce_limits", False)),
+        )
+
+    def _handle_backfill(self, payload: dict[str, Any]) -> dict[str, Any]:
+        records = payload.get("records")
+        if not isinstance(records, list):
+            raise ValueError("records must be a list")
+        shard_id = str(payload["shard_id"]).strip()
+        idempotency_key = str(payload["idempotency_key"]).strip()
+        if not shard_id or not idempotency_key:
+            raise ValueError("shard_id and idempotency_key must be non-empty")
+        cutoff = payload.get("cutoff_ts_ms")
+        source_version = payload.get("source_rule_version") or payload.get("rule_version")
+        return self._coordinator.backfill_records(
+            records,
+            shard_id=shard_id,
+            idempotency_key=idempotency_key,
+            source_rule_version=str(source_version) if source_version else None,
+            expected_lock_rev=payload.get("expected_lock_rev"),
+            cutoff_ts_ms=int(cutoff) if cutoff is not None else None,
+            reason=str(payload.get("reason", "api_backfill")),
         )
 
 

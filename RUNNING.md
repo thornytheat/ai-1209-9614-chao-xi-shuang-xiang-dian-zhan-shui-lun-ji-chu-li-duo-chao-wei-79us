@@ -14,4 +14,11 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m pytest -q
 ```
 
-请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`、`reconcile`/`repair`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+
+撤回/补录重核修复的终端验证：
+
+```sh
+PYTHONPATH=src python3 -m tidal_turbine_revert.cli reconcile   # 26 项叙事断言，退出码 0 即通过
+PYTHONPATH=src python3 -m tidal_turbine_revert.cli fuzz --rounds 12
+```

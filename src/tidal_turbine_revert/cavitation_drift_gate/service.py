@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from tidal_turbine_revert.ebb_flood_stepper.contracts import BidirectionalModelState
 from tidal_turbine_revert.runner_power_sum.contracts import RunnerAccumulator, RunnerPowerSummary
@@ -120,8 +120,14 @@ def assess_drift_and_fence(
     model_state: BidirectionalModelState,
     fence: VersionFenceState,
     policy: CavitationPolicy,
+    metrics: Mapping[str, Any] | None = None,
 ) -> CavitationDriftAssessment:
-    """Evaluate cavitation surges, head-variance drift, and stale calibration version fencing."""
+    """Evaluate cavitation surges, head-variance drift, and stale calibration version fencing.
+
+    When raw records are unavailable (ledger-only repair replay), ``metrics`` may carry the
+    per-phase counters captured at ingest: ``cavitation_rows``, ``max_cavitation_index`` and
+    ``outlier_units`` so alert conclusions can be re-derived without the original telemetry.
+    """
     reasons: list[str] = []
     stale_rejected = False
 
@@ -143,14 +149,20 @@ def assess_drift_and_fence(
     outlier_units: set[str] = set()
     active_rows = 0
     outlier_rows = 0
-    for rec in records:
-        if rec.status == "active" and rec.tidal_phase != "slack" and rec.unit_weight > 0.0:
-            active_rows += 1
-            if rec.cavitation_index > max_cav:
-                max_cav = rec.cavitation_index
-            if rec.cavitation_index > policy.cavitation_limit:
-                outlier_rows += 1
-                outlier_units.add(rec.unit_id)
+    if records:
+        for rec in records:
+            if rec.status == "active" and rec.tidal_phase != "slack" and rec.unit_weight > 0.0:
+                active_rows += 1
+                if rec.cavitation_index > max_cav:
+                    max_cav = rec.cavitation_index
+                if rec.cavitation_index > policy.cavitation_limit:
+                    outlier_rows += 1
+                    outlier_units.add(rec.unit_id)
+    elif metrics:
+        active_rows = int(metrics.get("active_rows", metrics.get("record_count", 0)) or 0)
+        outlier_rows = int(metrics.get("cavitation_rows", 0) or 0)
+        max_cav = float(metrics.get("max_cavitation_index", 0.0) or 0.0)
+        outlier_units = set(metrics.get("outlier_units", ()) or ())
 
     if outlier_rows > 0:
         reasons.append(f"cavitation_exceeded:{outlier_rows}_rows")

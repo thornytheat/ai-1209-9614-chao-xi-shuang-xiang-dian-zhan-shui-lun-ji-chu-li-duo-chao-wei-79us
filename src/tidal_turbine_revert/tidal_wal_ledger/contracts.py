@@ -33,6 +33,8 @@ class LedgerSnapshot:
     quarantined_shards: tuple[str, ...]
     committed_shard_count: int
     journal_mode: str
+    generation_snapshot: dict[str, Any] | None = None
+    open_alert_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,6 +45,8 @@ class LedgerSnapshot:
             "quarantined_shards": list(self.quarantined_shards),
             "committed_shard_count": self.committed_shard_count,
             "journal_mode": self.journal_mode,
+            "generation_snapshot": self.generation_snapshot,
+            "open_alert_count": self.open_alert_count,
         }
 
 

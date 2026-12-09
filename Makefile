@@ -1,4 +1,4 @@
-.PHONY: test demo bench fault-replay serve clean
+.PHONY: test demo bench fault-replay reconcile fuzz serve clean
 
 PYTHONPATH := src
 PYTHON := python3
@@ -14,6 +14,12 @@ bench:
 
 fault-replay:
 	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m tidal_turbine_revert.cli fault-replay
+
+reconcile:
+	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m tidal_turbine_revert.cli reconcile
+
+fuzz:
+	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m tidal_turbine_revert.cli fuzz --rounds 12
 
 serve:
 	PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m tidal_turbine_revert.cli serve --host 0.0.0.0 --port 8000
